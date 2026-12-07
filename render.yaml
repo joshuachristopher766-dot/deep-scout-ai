@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: deep-scout-free
+    runtime: python
+    plan: free
+    region: frankfurt
+    buildCommand: python -m compileall -q app.py
+    startCommand: python app.py
+    healthCheckPath: /health
