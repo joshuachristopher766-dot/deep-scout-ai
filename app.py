@@ -1,0 +1,161 @@
+"""Free football fixture data, news discovery and statistical baseline."""
+import json, os, re, threading, time, urllib.request, urllib.error, unicodedata, math
+from datetime import datetime, date, timedelta, timezone
+from urllib.parse import urlparse, parse_qs, urlencode, urlsplit, urlunsplit, parse_qsl
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from zoneinfo import ZoneInfo
+ROOT=Path(__file__).parent
+BERLIN=ZoneInfo('Europe/Berlin')
+LEAGUES={'BL1':'1. Bundesliga','BL2':'2. Bundesliga','PL':'Premier League','PD':'La Liga','SA':'Serie A','FL1':'Ligue 1','DED':'Eredivisie','PPL':'Primeira Liga','CL':'Champions League'}
+LOCK=threading.Lock()
+CACHE={}; NEWS_CACHE={}; LAST=0.
+def provider_json(url,headers=None):
+    with LOCK:
+        c=CACHE.get(url)
+        if c and time.monotonic()-c[0]<300: return c[1]
+    req=urllib.request.Request(url,headers={'Accept':'application/json','User-Agent':'DeepScoutFree/3.0',**(headers or {})})
+    with urllib.request.urlopen(req,timeout=18) as r: data=json.loads(r.read(12_000_000))
+    with LOCK:
+        if len(CACHE)>=80: CACHE.clear()
+        CACHE[url]=(time.monotonic(),data)
+    return data
+def local_kickoff(v):
+    try:
+        dt=datetime.fromisoformat(v.replace('Z','+00:00'))
+        if dt.tzinfo is None: dt=dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(BERLIN)
+    except (ValueError,TypeError,AttributeError): return None
+def fixtures(day,league):
+    selected=date.fromisoformat(day)
+    if not 1900<=selected.year<=2099 or league not in LEAGUES: raise ValueError('Ungültiges Datum oder Liga.')
+    season=selected.year if selected.month>=7 else selected.year-1
+    matches=[]; teams=set(); notes=[]
+    if league in ('BL1','BL2'):
+        url=f'https://api.openligadb.de/getmatchdata/{league.lower()}/{season}'
+        data=provider_json(url)
+        if not isinstance(data,list) or not data: raise ValueError('Keine Spielplandaten für diese Saison verfügbar.')
+        for m in data:
+            h=(m.get('team1') or {}).get('teamName'); a=(m.get('team2') or {}).get('teamName')
+            if not h or not a: continue
+            teams.update((h,a))
+            dt=local_kickoff(m.get('matchDateTimeUTC'))
+            if dt and dt.date()==selected:
+                matches.append({'id':str(m.get('matchID')),'home':h,'away':a,'kickoff':dt.isoformat(),'status':'Beendet' if m.get('matchIsFinished') else 'Laut Spielplan'})
+        source='OpenLigaDB'; source_url=url
+        notes.append('Community-Spielplan; Anstoßzeiten können sich ändern.')
+    else:
+        token=os.getenv('FOOTBALL_DATA_TOKEN')
+        if not token: raise ValueError('Diese Liga ist noch nicht verbunden. Bundesliga und 2. Bundesliga sind ohne Schlüssel verfügbar.')
+        base='https://api.football-data.org/v4/competitions/'+league
+        headers={'X-Auth-Token':token}
+        data=provider_json(base+'/matches?'+urlencode({'dateFrom':(selected-timedelta(days=1)).isoformat(),'dateTo':(selected+timedelta(days=2)).isoformat()}),headers)
+        for m in data.get('matches',[]):
+            h=(m.get('homeTeam') or {}).get('name'); a=(m.get('awayTeam') or {}).get('name')
+            dt=local_kickoff(m.get('utcDate'))
+            if h and a and dt and dt.date()==selected:
+                teams.update((h,a)); matches.append({'id':str(m.get('id')),'home':h,'away':a,'kickoff':dt.isoformat(),'status':m.get('status','Unbekannt')})
+        try:
+            teams.update(t['name'] for t in provider_json(base+'/teams?'+urlencode({'season':season}),headers).get('teams',[]) if t.get('name'))
+        except (ValueError,OSError): notes.append('Vollständige Vereinsliste nicht verfügbar.')
+        source='football-data.org'; source_url='https://www.football-data.org/'
+    return {'date':day,'league':league,'leagueName':LEAGUES[league],'matches':sorted(matches,key=lambda m:m['kickoff']),'teams':sorted(teams,key=str.casefold),'source':source,'sourceUrl':source_url,'notes':notes,'fetchedAt':datetime.now(timezone.utc).isoformat()}
+def clean_name(value):
+    value=' '.join(str(value).split())
+    if not 2<=len(value)<=90 or not all(c.isalnum() or c in " -.'’&()" for c in value): raise ValueError('Bitte gültige Mannschaftsnamen eingeben.')
+    return value
+def canonical(url):
+    try:
+        p=urlsplit(url)
+        if p.scheme not in ('http','https') or not p.hostname or p.username or p.password: return None
+        q=[(k,v) for k,v in parse_qsl(p.query) if not k.lower().startswith('utm_') and k.lower() not in ('fbclid','gclid','ref','mc_cid','mc_eid')]
+        return urlunsplit(('https',p.netloc.lower().removeprefix('www.'),p.path.rstrip('/') or '/',urlencode(sorted(q)),''))
+    except ValueError: return None
+def titlekey(title):
+    return re.sub(r'[^\w]+',' ',unicodedata.normalize('NFKC',title).casefold()).strip()
+def news(home,away,day,batch):
+    global LAST
+    home=clean_name(home); away=clean_name(away)
+    if home.casefold()==away.casefold(): raise ValueError('Zwei unterschiedliche Mannschaften auswählen.')
+    selected=date.fromisoformat(day); today=datetime.now(BERLIN).date()
+    if selected<today-timedelta(days=88): raise ValueError('Kostenloser Nachrichtenindex: nur die letzten ca. drei Monate.')
+    if selected>today+timedelta(days=90): raise ValueError('Zu weit in der Zukunft.')
+    queries=[f'"{home}" "{away}"',f'"{home}" (injury OR squad OR lineup OR football)',f'"{away}" (injury OR squad OR lineup OR football)',f'"{home}" (coach OR tactics OR form OR football)',f'"{away}" (coach OR tactics OR form OR football)',f'"{home}" "{away}" (football OR soccer OR match OR championship)']
+    if not 0<=batch<len(queries): raise ValueError('Ungültiger Suchdurchlauf.')
+    end=min(datetime.now(timezone.utc),datetime.combine(selected,datetime.min.time(),BERLIN).astimezone(timezone.utc)) if selected<today else datetime.now(timezone.utc)
+    start=max(end-timedelta(days=28),datetime.now(timezone.utc)-timedelta(days=89))
+    if end<=start: raise ValueError('Keine Nachrichten im Zeitfenster.')
+    key=(home.casefold(),away.casefold(),day,batch)
+    with LOCK:
+        c=NEWS_CACHE.get(key)
+        if c and time.monotonic()-c[0]<1800: return c[1]
+        if time.monotonic()-LAST<5.5: raise RuntimeError('Abruflimit des Nachrichtenindex. Bitte erneut versuchen.')
+        LAST=time.monotonic()
+    url='https://api.gdeltproject.org/api/v2/doc/doc?'+urlencode({'query':queries[batch],'mode':'artlist','format':'json','maxrecords':'250','sort':'hybridrel','startdatetime':start.strftime('%Y%m%d%H%M%S'),'enddatetime':end.strftime('%Y%m%d%H%M%S')})
+    req=urllib.request.Request(url,headers={'Accept':'application/json','User-Agent':'DeepScoutFree/3.0'})
+    try:
+        with urllib.request.urlopen(req,timeout=18) as response: result=json.loads(response.read(3_000_000))
+    except (OSError,ValueError) as err: raise RuntimeError('Nachrichtenindex momentan nicht erreichbar oder limitiert. Keine Quellen erfunden.') from err
+    rows=[]; seen=set(); titles=set()
+    for a in result.get('articles',[]) if isinstance(result,dict) else []:
+        if not isinstance(a,dict): continue
+        original=str(a.get('url','')); c=canonical(original); title=str(a.get('title',''))[:300]; t=titlekey(title)
+        if not c or not t or c in seen or t in titles: continue
+        seen.add(c); titles.add(t)
+        rows.append({'url':original,'key':c,'title':title,'titleKey':t,'domain':str(a.get('domain',''))[:160],'seen':str(a.get('seendate',''))[:24]})
+    data={'articles':rows,'query':queries[batch],'discovered':len(rows),'provider':'GDELT DOC 2.0','fullTextsRead':0,'fetchedAt':datetime.now(timezone.utc).isoformat()}
+    with LOCK:
+        if len(NEWS_CACHE)>=80: NEWS_CACHE.pop(next(iter(NEWS_CACHE)))
+        NEWS_CACHE[key]=(time.monotonic(),data)
+    return data
+def baseline(home,away,day,league):
+    home=clean_name(home); away=clean_name(away)
+    if home.casefold()==away.casefold(): raise ValueError('Zwei unterschiedliche Mannschaften auswählen.')
+    if league not in ('BL1','BL2'): raise ValueError('Historisches Tor-Modell nur für Bundesliga und 2. Bundesliga verfügbar.')
+    selected=date.fromisoformat(day); cutoff=min(selected,datetime.now(BERLIN).date()); season=selected.year if selected.month>=7 else selected.year-1
+    history=[]; seen=set(); sources=[]
+    for sy in (season,season-1):
+        url=f'https://api.openligadb.de/getmatchdata/{league.lower()}/{sy}'
+        records=provider_json(url)
+        if not isinstance(records,list) or not records: continue
+        sources.append(url)
+        for m in records:
+            dt=local_kickoff(m.get('matchDateTimeUTC'))
+            if not dt or dt.date()>=cutoff or not m.get('matchIsFinished'): continue
+            mid=m.get('matchID')
+            if mid in seen: continue
+            result=next((x for x in (m.get('matchResults') or []) if x.get('resultTypeID')==2),None)
+            if not result: continue
+            hg=result.get('pointsTeam1'); ag=result.get('pointsTeam2')
+            h=(m.get('team1') or {}).get('teamName',''); a=(m.get('team2') or {}).get('teamName','')
+            if not isinstance(hg,int) or not isinstance(ag,int) or not (0<=hg<=30 and 0<=ag<=30) or not h or not a: continue
+            seen.add(mid); history.append((dt,h.casefold(),a.casefold(),hg,ag))
+    history.sort(reverse=True)
+    hs=[r for r in history if r[1]==home.casefold()][:19]; aws=[r for r in history if r[2]==away.casefold()][:19]
+    if len(history)<40 or len(hs)<6 or len(aws)<6: raise ValueError(f'Zu wenige Daten: {len(history)} Ligaspiele, {len(hs)} Heimspiele, {len(aws)} Auswärtsspiele. Keine Prognose.')
+    H=sum(x[3] for x in history)/len(history); A=sum(x[4] for x in history)/len(history)
+    if H<=0 or A<=0: raise ValueError('Historische Torbasis unzureichend.')
+    strength=lambda rows,col,avg:(sum(x[col] for x in rows)/avg+5)/(len(rows)+5)
+    lh=H*strength(hs,3,H)*strength(aws,3,H); la=A*strength(aws,4,A)*strength(hs,4,A)
+    p=lambda k,l: math.exp(-l)*l**k/math.factorial(k)
+    scores=[(p(i,lh)*p(j,la),i,j) for i in range(31) for j in range(31)]; total=sum(x[0] for x in scores)
+    result=[sum(v for v,i,j in scores if cmp(i,j))/total for cmp in (lambda i,j:i>j,lambda i,j:i==j,lambda i,j:i<j)]
+    return {'probabilities':result,'expectedGoals':[lh,la],'sample':[len(history),len(hs),len(aws)],'topScores':[{'home':i,'away':j,'p':v/total} for v,i,j in sorted(scores,reverse=True)[:5]],'sources':sources,'cutoff':cutoff.isoformat()}
+class Handler(BaseHTTPRequestHandler):
+    def respond(self,status,payload,content_type='application/json; charset=utf-8'):
+        raw=payload if isinstance(payload,bytes) else json.dumps(payload,ensure_ascii=False).encode()
+        self.send_response(status); self.send_header('Content-Type',content_type); self.send_header('Content-Length',str(len(raw))); self.send_header('Cache-Control','no-store'); self.send_header('X-Content-Type-Options','nosniff'); self.send_header('Referrer-Policy','no-referrer'); self.send_header('X-Frame-Options','DENY'); self.end_headers(); self.wfile.write(raw)
+    def do_GET(self):
+        p=urlparse(self.path); q=parse_qs(p.query); get=lambda k,d='':q.get(k,[d])[0]
+        if p.path=='/': return self.respond(200,(ROOT/'index.html').read_bytes(),'text/html; charset=utf-8')
+        if p.path=='/health': return self.respond(200,{'ok':True,'paidAI':False})
+        try:
+            if p.path=='/api/fixtures': return self.respond(200,fixtures(get('date'),get('league')))
+            if p.path=='/api/baseline': return self.respond(200,baseline(get('home'),get('away'),get('date'),get('league')))
+            if p.path=='/api/news': return self.respond(200,news(get('home'),get('away'),get('date'),int(get('batch','0'))))
+        except ValueError as err: return self.respond(400,{'error':str(err)})
+        except RuntimeError as err: return self.respond(503,{'error':str(err)})
+        except Exception: return self.respond(502,{'error':'Datenanbieter derzeit nicht erreichbar. Bitte erneut versuchen.'})
+        return self.respond(404,{'error':'Nicht gefunden.'})
+if __name__=='__main__':
+    ThreadingHTTPServer(('0.0.0.0',int(os.getenv('PORT','8765'))),Handler).serve_forever()
