@@ -145,6 +145,11 @@ class Handler(BaseHTTPRequestHandler):
     def respond(self,status,payload,content_type='application/json; charset=utf-8'):
         raw=payload if isinstance(payload,bytes) else json.dumps(payload,ensure_ascii=False).encode()
         self.send_response(status); self.send_header('Content-Type',content_type); self.send_header('Content-Length',str(len(raw))); self.send_header('Cache-Control','no-store'); self.send_header('X-Content-Type-Options','nosniff'); self.send_header('Referrer-Policy','no-referrer'); self.send_header('X-Frame-Options','DENY'); self.end_headers(); self.wfile.write(raw)
+    def do_HEAD(self):
+        path=urlparse(self.path).path
+        self.send_response(200 if path in ('/','/health') else 404)
+        self.send_header('Content-Type','text/html; charset=utf-8' if path=='/' else 'application/json; charset=utf-8')
+        self.end_headers()
     def do_GET(self):
         p=urlparse(self.path); q=parse_qs(p.query); get=lambda k,d='':q.get(k,[d])[0]
         if p.path=='/': return self.respond(200,(ROOT/'index.html').read_bytes(),'text/html; charset=utf-8')
