@@ -94,7 +94,7 @@ def news(home,away,day,batch):
     url='https://api.gdeltproject.org/api/v2/doc/doc?'+urlencode({'query':queries[batch],'mode':'artlist','format':'json','maxrecords':'250','sort':'hybridrel','startdatetime':start.strftime('%Y%m%d%H%M%S'),'enddatetime':end.strftime('%Y%m%d%H%M%S')})
     req=urllib.request.Request(url,headers={'Accept':'application/json','User-Agent':'DeepScoutFree/3.0'})
     try:
-        with urllib.request.urlopen(req,timeout=18) as response: result=json.loads(response.read(3_000_000))
+        with urllib.request.urlopen(req,timeout=7) as response: result=json.loads(response.read(3_000_000))
     except (OSError,ValueError) as err: raise RuntimeError('Nachrichtenindex momentan nicht erreichbar oder limitiert. Keine Quellen erfunden.') from err
     rows=[]; seen=set(); titles=set()
     for a in result.get('articles',[]) if isinstance(result,dict) else []:
@@ -131,8 +131,18 @@ def baseline(home,away,day,league):
             if not isinstance(hg,int) or not isinstance(ag,int) or not (0<=hg<=30 and 0<=ag<=30) or not h or not a: continue
             seen.add(mid); history.append((dt,h.casefold(),a.casefold(),hg,ag))
     history.sort(reverse=True)
+
+    def form(team,n):
+        games=[r for r in history if team in (r[1],r[2])][:n]
+        gf=ga=w=d=l=0; last=[]
+        for dt,h,a,hg,ag in games:
+            x,y=(hg,ag) if h==team else (ag,hg)
+            gf+=x; ga+=y; w+=x>y; d+=x==y; l+=x<y
+            last.append({'date':dt.date().isoformat(),'opponent':a if h==team else h,'home':h==team,'score':f'{x}:{y}','result':'S' if x>y else 'U' if x==y else 'N'})
+        return {'n':len(games),'wins':w,'draws':d,'losses':l,'gf':gf,'ga':ga,'points':3*w+d,'last':last[:5]}
+    forms={'home':{str(n):form(home.casefold(),n) for n in (5,10,20)},'away':{str(n):form(away.casefold(),n) for n in (5,10,20)}}
     hs=[r for r in history if r[1]==home.casefold()][:19]; aws=[r for r in history if r[2]==away.casefold()][:19]
-    if len(history)<40 or len(hs)<6 or len(aws)<6: raise ValueError(f'Zu wenige Daten: {len(history)} Ligaspiele, {len(hs)} Heimspiele, {len(aws)} Auswärtsspiele. Keine Prognose.')
+    if len(history)<40 or len(hs)<6 or len(aws)<6: return {'probabilities':None,'reason':f'Zu wenige Daten: {len(history)} Ligaspiele, {len(hs)} Heimspiele, {len(aws)} Auswärtsspiele. Keine Prognose.','sample':[len(history),len(hs),len(aws)],'forms':forms,'sources':sources,'cutoff':cutoff.isoformat()}
     H=sum(x[3] for x in history)/len(history); A=sum(x[4] for x in history)/len(history)
     if H<=0 or A<=0: raise ValueError('Historische Torbasis unzureichend.')
     strength=lambda rows,col,avg:(sum(x[col] for x in rows)/avg+5)/(len(rows)+5)
@@ -140,7 +150,7 @@ def baseline(home,away,day,league):
     p=lambda k,l: math.exp(-l)*l**k/math.factorial(k)
     scores=[(p(i,lh)*p(j,la),i,j) for i in range(31) for j in range(31)]; total=sum(x[0] for x in scores)
     result=[sum(v for v,i,j in scores if cmp(i,j))/total for cmp in (lambda i,j:i>j,lambda i,j:i==j,lambda i,j:i<j)]
-    return {'probabilities':result,'expectedGoals':[lh,la],'sample':[len(history),len(hs),len(aws)],'topScores':[{'home':i,'away':j,'p':v/total} for v,i,j in sorted(scores,reverse=True)[:5]],'sources':sources,'cutoff':cutoff.isoformat()}
+    return {'probabilities':result,'forms':forms,'expectedGoals':[lh,la],'sample':[len(history),len(hs),len(aws)],'topScores':[{'home':i,'away':j,'p':v/total} for v,i,j in sorted(scores,reverse=True)[:5]],'sources':sources,'cutoff':cutoff.isoformat()}
 
 # Restricted public article retrieval. No arbitrary URL proxy, no redirect following.
 from html.parser import HTMLParser
@@ -220,10 +230,73 @@ def article_evidence(url,home,away,day):
         ARTICLE_CACHE[(matchkey,url)]=(time.monotonic(),result)
     return result
 
+
+# Official editorial feeds as independent fallback; only headlines/links, not full articles.
+from email.utils import parsedate_to_datetime
+from xml.etree import ElementTree as ET
+FEEDS={
+    'football':'https://www.sportschau.de/fussball/index~rss2.xml',
+    'bundesliga':'https://www.sportschau.de/fussball/bundesliga/index~rss2.xml',
+    'bundesliga2':'https://www.sportschau.de/fussball/bundesliga2/index~rss2.xml',
+    'national':'https://www.sportschau.de/fussball/nationalmannschaft/index~rss2.xml',
+}
+FEED_CACHE={}
+def team_terms(name):
+    key=titlekey(name)
+    aliases={'hamburger sv':('hamburger sv','hsv','hamburg'),'fc schalke 04':('schalke 04','schalke','s04'),'borussia dortmund':('borussia dortmund','dortmund','bvb'),'fc bayern münchen':('bayern münchen','fc bayern','bayern munich'),'1 fc köln':('fc köln','1 fc köln','effzeh')}
+    if key in aliases: return aliases[key]
+    return (key,) if len(key)>1 else ()
+def read_feed(name,url):
+    with LOCK: cached=FEED_CACHE.get(name)
+    if cached and time.monotonic()-cached[0]<300: return cached[1]
+    req=urllib.request.Request(url,headers={'Accept':'application/rss+xml, application/xml, text/xml','User-Agent':'DeepScoutFree/5.0'})
+    with urllib.request.urlopen(req,timeout=8) as response:
+        raw=response.read(1_500_001)
+    if len(raw)>1_500_000 or b'<!DOCTYPE' in raw.upper() or b'<!ENTITY' in raw.upper(): raise ValueError('Feed nicht unterstützt.')
+    root=ET.fromstring(raw); items=[]
+    for item in root.findall('.//item'):
+        title=(item.findtext('title') or '').strip(); link=(item.findtext('link') or '').strip(); pub=(item.findtext('pubDate') or '').strip()
+        if not title or not link or not pub: continue
+        try:
+            timestamp=parsedate_to_datetime(pub)
+            if timestamp.tzinfo is None: continue
+        except (ValueError,TypeError): continue
+        items.append((title,link,timestamp))
+    with LOCK: FEED_CACHE[name]=(time.monotonic(),items)
+    return items
+def rss_news(home,away,day,kind='clubs'):
+    home=clean_name(home); away=clean_name(away); selected=date.fromisoformat(day)
+    today=datetime.now(BERLIN).date()
+    cutoff=min(datetime.now(timezone.utc),datetime.combine(selected,datetime.min.time(),BERLIN).astimezone(timezone.utc)) if selected<today else datetime.now(timezone.utc)
+    terms=team_terms(home)+team_terms(away)
+    names=('football','national') if kind=='national' else ('football','bundesliga','bundesliga2')
+    rows=[]; seen=set(); titles=set(); checked=[]; errors=[]
+    def load(name):
+        try:return name,read_feed(name,FEEDS[name]),None
+        except (OSError,ValueError,ET.ParseError,LookupError):return name,[], 'Feed nicht erreichbar'
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for name,items,err in pool.map(load,names):
+            if err: errors.append(name); continue
+            checked.append(name)
+            for title,link,stamp in items:
+                if stamp>=cutoff or stamp<cutoff-timedelta(days=35): continue
+                normalized=' '+titlekey(title)+' '
+                if not any(' '+t+' ' in normalized for t in terms): continue
+                key=canonical(link); tk=titlekey(title)
+                if not key or key in seen or tk in titles: continue
+                seen.add(key); titles.add(tk)
+                rows.append({'url':link,'key':key,'title':title[:300],'titleKey':tk,'readableCandidate':allowed_article(link),'domain':'sportschau.de','seen':stamp.isoformat(),'provider':'Sportschau RSS'})
+    data={'articles':rows,'query':'Sportschau RSS: Mannschaftsnamen im Titel','provider':'Sportschau RSS','checked':checked,'errors':errors,'discovered':len(rows)}
+    with LOCK:
+        NEWS_CACHE[(home.casefold(),away.casefold(),day,-1)]=(time.monotonic(),data)
+    return data
+
 class Handler(BaseHTTPRequestHandler):
     def respond(self,status,payload,content_type='application/json; charset=utf-8'):
         raw=payload if isinstance(payload,bytes) else json.dumps(payload,ensure_ascii=False).encode()
-        self.send_response(status); self.send_header('Content-Type',content_type); self.send_header('Content-Length',str(len(raw))); self.send_header('Cache-Control','no-store'); self.send_header('X-Content-Type-Options','nosniff'); self.send_header('Referrer-Policy','no-referrer'); self.send_header('X-Frame-Options','DENY'); self.end_headers(); self.wfile.write(raw)
+        self.send_response(status); self.send_header('Content-Type',content_type); self.send_header('Content-Length',str(len(raw))); self.send_header('Cache-Control','no-store'); self.send_header('X-Content-Type-Options','nosniff'); self.send_header('Referrer-Policy','no-referrer'); self.send_header('X-Frame-Options','DENY'); self.end_headers()
+        try: self.wfile.write(raw)
+        except (BrokenPipeError,ConnectionResetError): pass
     def do_HEAD(self):
         path=urlparse(self.path).path
         self.send_response(200 if path in ('/','/health') else 404)
@@ -232,11 +305,12 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         p=urlparse(self.path); q=parse_qs(p.query); get=lambda k,d='':q.get(k,[d])[0]
         if p.path=='/': return self.respond(200,(ROOT/'index.html').read_bytes(),'text/html; charset=utf-8')
-        if p.path=='/health': return self.respond(200,{'ok':True,'paidAI':False,'researchVersion':4})
+        if p.path=='/health': return self.respond(200,{'ok':True,'paidAI':False,'researchVersion':5})
         try:
             if p.path=='/api/fixtures': return self.respond(200,fixtures(get('date'),get('league')))
             if p.path=='/api/baseline': return self.respond(200,baseline(get('home'),get('away'),get('date'),get('league')))
             if p.path=='/api/read': return self.respond(200,article_evidence(get('url'),get('home'),get('away'),get('date')))
+            if p.path=='/api/rss': return self.respond(200,rss_news(get('home'),get('away'),get('date'),get('kind','clubs')))
             if p.path=='/api/news': return self.respond(200,news(get('home'),get('away'),get('date'),int(get('batch','0'))))
         except ValueError as err: return self.respond(400,{'error':str(err)})
         except RuntimeError as err: return self.respond(503,{'error':str(err)})
