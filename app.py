@@ -80,7 +80,7 @@ def news(home,away,day,batch):
     selected=date.fromisoformat(day); today=datetime.now(BERLIN).date()
     if selected<today-timedelta(days=88): raise ValueError('Kostenloser Nachrichtenindex: nur die letzten ca. drei Monate.')
     if selected>today+timedelta(days=90): raise ValueError('Zu weit in der Zukunft.')
-    queries=[f'"{home}" "{away}"',f'"{home}" (injury OR squad OR lineup OR football)',f'"{away}" (injury OR squad OR lineup OR football)',f'"{home}" (coach OR tactics OR form OR football)',f'"{away}" (coach OR tactics OR form OR football)',f'"{home}" "{away}" (football OR soccer OR match OR championship)']
+    queries=[f'"{home}" "{away}"',f'"{home}" (injury OR squad OR lineup OR football)',f'"{away}" (injury OR squad OR lineup OR football)',f'"{home}" (coach OR tactics OR form OR football)',f'"{away}" (coach OR tactics OR form OR football)',f'"{home}" "{away}" (football OR soccer OR match OR championship)',f'"{home}" (Aufstellung OR Verletzung OR Trainer OR Fußball)',f'"{away}" (Aufstellung OR Verletzung OR Trainer OR Fußball)',f'"{home}" (statistics OR "expected goals" OR training OR rotation)',f'"{away}" (statistics OR "expected goals" OR training OR rotation)']
     if not 0<=batch<len(queries): raise ValueError('Ungültiger Suchdurchlauf.')
     end=min(datetime.now(timezone.utc),datetime.combine(selected,datetime.min.time(),BERLIN).astimezone(timezone.utc)) if selected<today else datetime.now(timezone.utc)
     start=max(end-timedelta(days=28),datetime.now(timezone.utc)-timedelta(days=89))
@@ -102,7 +102,7 @@ def news(home,away,day,batch):
         original=str(a.get('url','')); c=canonical(original); title=str(a.get('title',''))[:300]; t=titlekey(title)
         if not c or not t or c in seen or t in titles: continue
         seen.add(c); titles.add(t)
-        rows.append({'url':original,'key':c,'title':title,'titleKey':t,'domain':str(a.get('domain',''))[:160],'seen':str(a.get('seendate',''))[:24]})
+        rows.append({'url':original,'key':c,'title':title,'titleKey':t,'readableCandidate':allowed_article(original),'domain':str(a.get('domain',''))[:160],'seen':str(a.get('seendate',''))[:24]})
     data={'articles':rows,'query':queries[batch],'discovered':len(rows),'provider':'GDELT DOC 2.0','fullTextsRead':0,'fetchedAt':datetime.now(timezone.utc).isoformat()}
     with LOCK:
         if len(NEWS_CACHE)>=80: NEWS_CACHE.pop(next(iter(NEWS_CACHE)))
@@ -141,6 +141,85 @@ def baseline(home,away,day,league):
     scores=[(p(i,lh)*p(j,la),i,j) for i in range(31) for j in range(31)]; total=sum(x[0] for x in scores)
     result=[sum(v for v,i,j in scores if cmp(i,j))/total for cmp in (lambda i,j:i>j,lambda i,j:i==j,lambda i,j:i<j)]
     return {'probabilities':result,'expectedGoals':[lh,la],'sample':[len(history),len(hs),len(aws)],'topScores':[{'home':i,'away':j,'p':v/total} for v,i,j in sorted(scores,reverse=True)[:5]],'sources':sources,'cutoff':cutoff.isoformat()}
+
+# Restricted public article retrieval. No arbitrary URL proxy, no redirect following.
+from html.parser import HTMLParser
+from urllib.robotparser import RobotFileParser
+from concurrent.futures import ThreadPoolExecutor
+ARTICLE_HOSTS={'sportschau.de','kicker.de','sport1.de','zdf.de','bundesliga.com','dfb.de','fifa.com','uefa.com','bbc.com','bbc.co.uk','theguardian.com','espn.com','skysports.com','goal.com','transfermarkt.de','transfermarkt.com','allafrica.com','dw.com','reuters.com','apnews.com','independent.co.uk','sportingnews.com','football-espana.net','football-italia.net','as.com','marca.com','lequipe.fr','rte.ie','cbc.ca','abc.net.au','nos.nl','nu.nl','soccernews.nl','sportsnet.ca'}
+ARTICLE_CACHE={}; ROBOTS_CACHE={}; READ_LIMIT=threading.BoundedSemaphore(4)
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self,*args,**kwargs): return None
+ARTICLE_OPENER=urllib.request.build_opener(NoRedirect())
+AGENT='DeepScoutFree'
+def allowed_article(url):
+    try:
+        p=urlsplit(url)
+        return p.scheme=='https' and p.port in (None,443) and not p.username and not p.password and p.hostname is not None and p.hostname.removeprefix('www.') in ARTICLE_HOSTS and len(url)<1800
+    except (ValueError,TypeError): return False
+def article_get(url,limit):
+    if not allowed_article(url): raise ValueError('Domain nicht freigegeben.')
+    req=urllib.request.Request(url,headers={'User-Agent':AGENT+'/4.0','Accept':'text/html,text/plain;q=0.9','Accept-Encoding':'identity'})
+    with ARTICLE_OPENER.open(req,timeout=6) as response:
+        if response.headers.get('Content-Encoding','identity')!='identity': raise ValueError('Nicht unterstützte Kodierung.')
+        return response.read(limit).decode(response.headers.get_content_charset() or 'utf-8',errors='replace')
+def robots_ok(url):
+    p=urlsplit(url); host=p.hostname; key=host
+    with LOCK: cached=ROBOTS_CACHE.get(key)
+    if cached and time.monotonic()-cached[0]<1800: return cached[1].can_fetch(AGENT,url) if cached[1] else False
+    rp=RobotFileParser()
+    try: rp.parse(article_get('https://'+host+'/robots.txt',180000).splitlines())
+    except urllib.error.HTTPError as e:
+        if e.code==404: rp.parse([])
+        else: rp=None
+    except (OSError,ValueError,LookupError): rp=None
+    with LOCK: ROBOTS_CACHE[key]=(time.monotonic(),rp)
+    return bool(rp and rp.can_fetch(AGENT,url))
+class ArticleParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True); self.scope=0; self.in_p=False; self.parts=[]; self.paragraphs=[]; self.skip=0
+    def handle_starttag(self,tag,attrs):
+        if tag in ('article','main'): self.scope+=1
+        if tag in ('script','style','nav','footer','aside'): self.skip+=1
+        if tag=='p' and self.scope and not self.skip: self.in_p=True; self.parts=[]
+    def handle_data(self,data):
+        if self.in_p and not self.skip: self.parts.append(data)
+    def handle_endtag(self,tag):
+        if tag=='p' and self.in_p:
+            p=' '.join(''.join(self.parts).split()); self.in_p=False
+            if len(p)>=90: self.paragraphs.append(p)
+        if tag in ('article','main'): self.scope=max(0,self.scope-1)
+        if tag in ('script','style','nav','footer','aside'): self.skip=max(0,self.skip-1)
+TOPICS={'Kader / Ausfälle':('injur','verletz','sperre','suspend','absen','kader','squad','lineup','aufstellung'),'Form / Resultate':('form','siege','niederlag','wins','defeat',' unbeaten','results','ergebnis'),'Taktik / Trainer':('tactic','taktik','formation','pressing','trainer','coach'),'Belastung / Termine':('rest','fatigue','rotation','belastung','spielplan','fixture','travel'),'Statistik / xG':('expected goals','xg','statistik','statistics','shots','torsch')}
+def article_evidence(url,home,away,day):
+    home=clean_name(home); away=clean_name(away); date.fromisoformat(day)
+    matchkey=(home.casefold(),away.casefold(),day)
+    with LOCK:
+        known=any(k[:3]==matchkey and time.monotonic()-v[0]<1800 and any(a['url']==url for a in v[1]['articles']) for k,v in NEWS_CACHE.items())
+        c=ARTICLE_CACHE.get((matchkey,url))
+    if not known: return {'status':'skipped','reason':'Nicht in aktuellen Suchtreffern.'}
+    if not allowed_article(url): return {'status':'skipped','reason':'Domain nicht für automatischen Abruf freigegeben.'}
+    if c and time.monotonic()-c[0]<1800: return c[1]
+    if not READ_LIMIT.acquire(timeout=0): return {'status':'busy','reason':'Abruflimit erreicht.'}
+    try:
+        if not robots_ok(url): result={'status':'skipped','reason':'Robots-Regeln oder Erreichbarkeit verhindern Abruf.'}
+        else:
+            parser=ArticleParser(); parser.feed(article_get(url,800000))
+            tokens=[w for n in (home,away) for w in re.findall(r'\w+',n.casefold()) if len(w)>=4 and w not in ('club','football','verein','nationalmannschaft','frauen','herren','united','city','real','borussia','sport')]
+            paras=[p for p in parser.paragraphs if any(t in p.casefold() for t in tokens)]
+            if not paras: result={'status':'skipped','reason':'Kein frei zugänglicher relevanter Artikelabsatz erkannt.'}
+            else:
+                combined=' '.join(paras).casefold()
+                topics=[topic for topic,terms in TOPICS.items() if any(t in combined for t in terms)]
+                evidence=max(paras,key=lambda p:sum(t in p.casefold() for terms in TOPICS.values() for t in terms))
+                result={'status':'read','excerpt':' '.join(evidence.split()[:20])+(' …' if len(evidence.split())>20 else ''),'paragraphs':len(paras),'topics':topics,'reason':'Automatisch extrahierter Auszug; nicht KI-verifiziert.'}
+    except (OSError,ValueError,LookupError): result={'status':'skipped','reason':'Artikel nicht direkt zugänglich (Timeout, Redirect oder Zugriffsbeschränkung).'}
+    finally: READ_LIMIT.release()
+    with LOCK:
+        if len(ARTICLE_CACHE)>=500: ARTICLE_CACHE.pop(next(iter(ARTICLE_CACHE)))
+        ARTICLE_CACHE[(matchkey,url)]=(time.monotonic(),result)
+    return result
+
 class Handler(BaseHTTPRequestHandler):
     def respond(self,status,payload,content_type='application/json; charset=utf-8'):
         raw=payload if isinstance(payload,bytes) else json.dumps(payload,ensure_ascii=False).encode()
@@ -153,10 +232,11 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         p=urlparse(self.path); q=parse_qs(p.query); get=lambda k,d='':q.get(k,[d])[0]
         if p.path=='/': return self.respond(200,(ROOT/'index.html').read_bytes(),'text/html; charset=utf-8')
-        if p.path=='/health': return self.respond(200,{'ok':True,'paidAI':False})
+        if p.path=='/health': return self.respond(200,{'ok':True,'paidAI':False,'researchVersion':4})
         try:
             if p.path=='/api/fixtures': return self.respond(200,fixtures(get('date'),get('league')))
             if p.path=='/api/baseline': return self.respond(200,baseline(get('home'),get('away'),get('date'),get('league')))
+            if p.path=='/api/read': return self.respond(200,article_evidence(get('url'),get('home'),get('away'),get('date')))
             if p.path=='/api/news': return self.respond(200,news(get('home'),get('away'),get('date'),int(get('batch','0'))))
         except ValueError as err: return self.respond(400,{'error':str(err)})
         except RuntimeError as err: return self.respond(503,{'error':str(err)})
